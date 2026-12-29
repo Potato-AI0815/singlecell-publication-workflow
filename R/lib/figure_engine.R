@@ -77,6 +77,26 @@ publication_point_layer <- function(mapping, data, size = 0.25, alpha = 0.75, ra
   ggplot2::geom_point(mapping = mapping, data = data, size = size, alpha = alpha, stroke = 0)
 }
 
+# Unified embedding point-size selection. A configured positive number is
+# respected exactly; "auto", an omitted value, or a non-positive number falls
+# back to a size interpolated on the log-log scale from the DISPLAYED point
+# count (anchors: 1200 points -> 1.05, 10000 -> 0.5, 50000 -> 0.25), clamped
+# to [0.2, 1.2]. High-density plots keep rasterization via raster_threshold.
+resolve_embedding_point_size <- function(configured = NULL, n_points = 0) {
+  num <- tryCatch(suppressWarnings(as.numeric(configured)), error = function(e) NA_real_)
+  if (length(num) == 1L && is.finite(num) && num > 0) return(num)
+  n <- tryCatch(suppressWarnings(as.numeric(n_points)), error = function(e) NA_real_)
+  if (length(n) != 1L || !is.finite(n) || n < 1) n <- 1
+  anchor_n <- log10(c(1200, 10000, 50000))
+  anchor_s <- log10(c(1.05, 0.5, 0.25))
+  ln <- log10(n)
+  s <- if (ln <= anchor_n[1L]) anchor_s[1L] else if (ln >= anchor_n[3L]) anchor_s[3L] else {
+    i <- findInterval(ln, anchor_n)
+    anchor_s[i] + (anchor_s[i + 1L] - anchor_s[i]) * (ln - anchor_n[i]) / (anchor_n[i + 1L] - anchor_n[i])
+  }
+  round(min(1.2, max(0.2, 10^s)), 3L)
+}
+
 axis_arrow_layers <- function(df, x_label = "UMAP 1", y_label = "UMAP 2", fraction = 0.14, inset = 0.04, linewidth = 0.45, text_size = 3.0) {
   xr <- range(df$embedding_1, finite = TRUE)
   yr <- range(df$embedding_2, finite = TRUE)
@@ -180,9 +200,12 @@ plot_embedding_discrete <- function(ctx, obj, group_by, reduction = "auto", titl
   palette <- palette %||% setNames(categorical_palette(length(lev)), lev)
   palette <- palette[lev]
   max_points <- max_points %||% figure_cfg(ctx, "max_embedding_points", 80000)
-  point_size <- point_size %||% figure_cfg(ctx, "embedding_point_size", if (nrow(df_all) > 50000) 0.12 else 0.22)
+  point_size_cfg <- point_size %||% figure_cfg(ctx, "embedding_point_size", "auto")
   point_alpha <- point_alpha %||% figure_cfg(ctx, "embedding_point_alpha", 0.78)
   plot_df <- stratified_downsample(df_all, "group_value", max_points, ctx$cfg$runtime$seed %||% 1L)
+  point_size <- resolve_embedding_point_size(point_size_cfg, nrow(plot_df))
+  legend_point_size <- tryCatch(suppressWarnings(as.numeric(figure_cfg(ctx, "embedding_legend_point_size", 3))), error = function(e) NA_real_)
+  if (length(legend_point_size) != 1L || !is.finite(legend_point_size) || legend_point_size <= 0) legend_point_size <- 3
   hull_df <- if (isTRUE(hulls)) make_embedding_hulls(df_all, "group_value",
                                                      minimum_cells = figure_cfg(ctx, "hull_minimum_cells", 80),
                                                      component_method = figure_cfg(ctx, "hull_component_method", "auto"),
@@ -191,14 +214,15 @@ plot_embedding_discrete <- function(ctx, obj, group_by, reduction = "auto", titl
   if (nrow(hull_df)) {
     p <- p + ggplot2::geom_polygon(data = hull_df,
       ggplot2::aes(x = embedding_1, y = embedding_2, group = component, fill = group_value),
-      alpha = figure_cfg(ctx, "hull_alpha", 0.14), colour = NA, show.legend = FALSE)
+      alpha = figure_cfg(ctx, "hull_alpha", 0.14), colour = NA, show.legend = FALSE) +
+      ggplot2::scale_fill_manual(values = palette, drop = FALSE, na.value = "#BDBDBD")
   }
   p <- p + publication_point_layer(ggplot2::aes(x = embedding_1, y = embedding_2, colour = group_value),
                                    plot_df, size = point_size, alpha = point_alpha,
                                    raster = nrow(plot_df) >= figure_cfg(ctx, "raster_threshold", 30000),
                                    raster_dpi = figure_cfg(ctx, "raster_dpi", 300)) +
     ggplot2::scale_colour_manual(values = palette, drop = FALSE, na.value = "#BDBDBD") +
-    ggplot2::scale_fill_manual(values = palette, drop = FALSE, na.value = "#BDBDBD") +
+    ggplot2::guides(colour = ggplot2::guide_legend(override.aes = list(size = legend_point_size, alpha = 1))) +
     ggplot2::coord_fixed(clip = "off") + embedding_theme(ctx) +
     ggplot2::labs(title = title %||% paste("Embedding by", group_by), colour = gsub("_", " ", group_by))
   if (isTRUE(labels)) {
@@ -219,7 +243,8 @@ plot_embedding_discrete <- function(ctx, obj, group_by, reduction = "auto", titl
   if (identical(figure_cfg(ctx, "embedding_axis_style", "arrows"), "arrows")) p <- p + axis_arrow_layers(df_all, axis_names[1], axis_names[2])
   list(plot = p, source_data = list(cells = df_all, hulls = hull_df),
        parameters = list(type = "embedding_discrete", reduction = red, group_by = group_by,
-                         labels = labels, hulls = hulls, point_size = point_size, point_alpha = point_alpha,
+                         labels = labels, hulls = hulls, point_size = point_size, point_size_config = point_size_cfg,
+                         legend_point_size = legend_point_size, point_alpha = point_alpha,
                          max_points_plot = max_points, n_cells_total = nrow(df_all), n_cells_plotted = nrow(plot_df), palette = as.list(palette)))
 }
 
@@ -237,6 +262,9 @@ plot_embedding_continuous <- function(ctx, obj, feature, reduction = "auto", tit
   df_all$value_display <- pmin(pmax(df_all$value_raw, lim[1]), lim[2])
   max_points <- max_points %||% figure_cfg(ctx, "max_embedding_points", 80000)
   plot_df <- stratified_downsample(df_all, NULL, max_points, ctx$cfg$runtime$seed %||% 1L)
+  point_size_cfg <- figure_cfg(ctx, "embedding_point_size", "auto")
+  point_size <- resolve_embedding_point_size(point_size_cfg, nrow(plot_df))
+  point_alpha <- figure_cfg(ctx, "embedding_point_alpha", 0.8)
   symmetric <- is.finite(midpoint) && lim[1] < midpoint && lim[2] > midpoint
   maxabs <- max(abs(lim - midpoint))
   scale_obj <- if (symmetric) {
@@ -248,8 +276,7 @@ plot_embedding_continuous <- function(ctx, obj, feature, reduction = "auto", tit
   }
   p <- ggplot2::ggplot() +
     publication_point_layer(ggplot2::aes(embedding_1, embedding_2, colour = value_display), plot_df,
-      size = figure_cfg(ctx, "embedding_point_size", if (nrow(df_all) > 50000) 0.12 else 0.22),
-      alpha = figure_cfg(ctx, "embedding_point_alpha", 0.8),
+      size = point_size, alpha = point_alpha,
       raster = nrow(plot_df) >= figure_cfg(ctx, "raster_threshold", 30000),
       raster_dpi = figure_cfg(ctx, "raster_dpi", 300)) + scale_obj +
     ggplot2::coord_fixed(clip = "off") + embedding_theme(ctx) +
@@ -258,7 +285,9 @@ plot_embedding_continuous <- function(ctx, obj, feature, reduction = "auto", tit
   if (identical(figure_cfg(ctx, "embedding_axis_style", "arrows"), "arrows")) p <- p + axis_arrow_layers(df_all, axis_names[1], axis_names[2])
   list(plot = p, source_data = df_all,
        parameters = list(type = "embedding_continuous", feature = feature, reduction = red, midpoint = midpoint,
-                         quantile_limits = quantile_limits, display_limits = lim, n_cells_total = nrow(df_all), n_cells_plotted = nrow(plot_df)))
+                         quantile_limits = quantile_limits, display_limits = lim, point_size = point_size,
+                         point_size_config = point_size_cfg, point_alpha = point_alpha,
+                         n_cells_total = nrow(df_all), n_cells_plotted = nrow(plot_df)))
 }
 
 split_violin_polygon_data <- function(df, x_col, split_col, value_col, width = 0.9, n_density = 256L, trim = TRUE) {
@@ -443,9 +472,11 @@ plot_trajectory_embedding <- function(ctx, cell_data, curve_data, node_data = NU
   reqp <- c("embedding_1", "embedding_2", "lineage", "curve_order")
   if (!all(reqc %in% names(cell_data))) stop("Trajectory cell table is incomplete.")
   if (!all(reqp %in% names(curve_data))) stop("Trajectory curve table is incomplete.")
+  point_size_cfg <- figure_cfg(ctx, "embedding_point_size", "auto")
+  point_size <- resolve_embedding_point_size(point_size_cfg, nrow(cell_data))
   p <- ggplot2::ggplot() +
     publication_point_layer(ggplot2::aes(embedding_1, embedding_2, colour = pseudotime), cell_data,
-      size = figure_cfg(ctx, "embedding_point_size", 0.18), alpha = 0.68,
+      size = point_size, alpha = 0.68,
       raster = nrow(cell_data) >= figure_cfg(ctx, "raster_threshold", 30000), raster_dpi = figure_cfg(ctx, "raster_dpi", 300)) +
     ggplot2::geom_path(data = curve_data[order(curve_data$lineage, curve_data$curve_order), , drop = FALSE],
       ggplot2::aes(embedding_1, embedding_2, group = lineage), colour = "black", linewidth = 0.75,
@@ -459,7 +490,8 @@ plot_trajectory_embedding <- function(ctx, cell_data, curve_data, node_data = NU
   }
   p <- p + axis_arrow_layers(cell_data, "UMAP 1", "UMAP 2")
   list(plot = p, source_data = list(cells = cell_data, curves = curve_data, nodes = node_data %||% data.frame()),
-       parameters = list(type = "trajectory_embedding", n_cells = nrow(cell_data), n_curve_points = nrow(curve_data), lineages = unique(curve_data$lineage)))
+       parameters = list(type = "trajectory_embedding", n_cells = nrow(cell_data), n_curve_points = nrow(curve_data),
+                         point_size = point_size, point_size_config = point_size_cfg, lineages = unique(curve_data$lineage)))
 }
 
 pseudotime_trend_data <- function(df, pseudotime_col, value_col, group_col = NULL, bins = 40L, span = 0.45) {
@@ -713,4 +745,3 @@ export_plot_set <- function(ctx, plot_obj, stem, subdir = "main", width_mm = NUL
     figure_id = stem, collection = if (identical(subdir, "extended")) "extended" else "main",
     width_mm = width_mm, height_mm = height_mm)
 }
-

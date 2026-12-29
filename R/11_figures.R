@@ -133,8 +133,15 @@ stage_main <- function(ctx) {
         plot_composition_by_condition(ctx, comp), "extended", 297, 210))
     }
     if (as_flag(ctx$cfg$metadata$paired, FALSE) && "patient_id" %in% names(comp)) {
-      add_status(try_export_figure(ctx, "Composition_03_paired", "paired_composition",
-        plot_paired_composition(ctx, comp), "extended", 297, 210))
+      # The paired panel must use the same complete one-to-one pairs as stage 08.
+      paired_rows <- paired_composition_rows(ctx, comp)
+      if (nrow(paired_rows)) {
+        add_status(try_export_figure(ctx, "Composition_03_paired", "paired_composition",
+          plot_paired_composition(ctx, paired_rows), "extended", 297, 210))
+      } else {
+        add_status(figure_status_row("Composition_03_paired", "paired_composition",
+          "NOT_EVALUABLE", "no complete one-to-one pairs in the configured contrast"))
+      }
     }
   } else add_status(figure_status_row("Composition_01_stacked_samples", "composition_stacked", "NOT_EVALUABLE", "composition Source Data absent"))
 
@@ -617,4 +624,15 @@ stage_main <- function(ctx) {
   status <- do.call(rbind, statuses)
   write_csv_safe(status, file.path(ctx$dirs$qa, "figure_generation_status.csv"))
   if (!any(status$status %in% c("EXPORTED", "SKIPPED_EXISTING"))) stop("The figure engine did not export or reuse any figure.")
+}
+
+paired_composition_rows <- function(ctx, comp) {
+  ref <- ctx$cfg$comparisons$reference
+  tar <- ctx$cfg$comparisons$target
+  parts <- lapply(split(comp, comp$cell_type), function(d) {
+    validate_design(d, ref, tar, paired = TRUE)$data
+  })
+  d <- if (length(parts)) do.call(rbind, parts) else comp[0, , drop = FALSE]
+  d$condition <- factor(d$condition, levels = c(ref, tar))
+  d
 }

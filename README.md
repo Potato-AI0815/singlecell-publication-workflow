@@ -1,5 +1,18 @@
 # SingleCell Publication Workflow
 
+## Cohort selection and paired inference (unreleased)
+
+For a prespecified subset use an array such as `input.include_sample_ids: ["001", "002"]`. Omit it or use `[]` to retain all samples. Supply the exact sample IDs after metadata mapping. Always quote identifiers. Check `00_input_audit/cohort_selection_audit.csv` before interpreting results. Changed cohorts and designs require a new full run. An existing run directory must not be reused for different settings.
+
+Declare `metadata.paired` explicitly. Paired comparisons use complete one-to-one biological pairs within each cell type after eligibility filtering. Multiple libraries from one donor and condition require a justified upstream pooling strategy. An unmatched sample cannot substitute for a missing partner. For unpaired designs declare donors when available and document why samples are independent when donors are unavailable. Calculate composition using all recovered cells in each retained sample. A cell type with no observed cells in that sample contributes 0%. The minimum cell count per pseudobulk applies only to differential expression, so the number of eligible pairs can differ between analyses. Use `06_composition/composition_sample_audit.csv` and `07_differential_expression/de_sample_audit.csv` to verify the inferential subset alongside the status tables. Insufficient replication gives descriptive composition and a NOT_EVALUABLE differential expression status. Paired models add the patient automatically. Supported adjustment columns are batch and tissue. Use the same model and cohort when regenerating figures, even when no sample list was specified.
+
+New templates size embedding points automatically for the number of displayed cells. A positive numeric override preserves a fixed point size. Examine the exported proof at its intended size, including the colour legend and the point layer.
+
+The approach follows [Seurat pseudobulk aggregation](https://satijalab.org/seurat/articles/de_vignette.html), [edgeR blocking for paired samples](https://bioconductor.org/packages/release/bioc/vignettes/edgeR/inst/doc/edgeRUsersGuide.pdf#page=43) and the [replication benchmark by Squair et al.](https://www.nature.com/articles/s41467-021-25960-2). See also the [muscat discussion of cluster-specific filtering](https://github.com/HelenaLC/muscat/issues/136). One-to-one eligibility is a conservative workflow rule for this model.
+
+Run `Rscript tests/test_cohort_lock.R`, `Rscript tests/test_design_guards.R`, `Rscript tests/test_cache_and_pairs.R`, `Rscript tests/test_paired_contrast.R` and `Rscript tests/test_embedding_visibility.R` from the repository root.
+
+
 **Version:** `v0.1.0-alpha`  
 **Status:** experimental public alpha  
 **License:** GPL-3.0-or-later for this repository's original code; third-party tools remain under their own terms.

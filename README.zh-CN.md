@@ -1,5 +1,12 @@
 # SingleCell Publication Workflow v0.1.0-alpha
 
+## 样本范围与配对分析更新（未单独发版）
+
+按预设方案在 `input` 下填写 `include_sample_ids: ["001", "002"]`，用引号保留前导零。不填或填 `[]` 表示全量。以合并元数据后的样本编号精确匹配，核对 `00_input_audit/cohort_selection_audit.csv`。改变名单、配对或比较设计后应新建运行，避免旧结果混入。
+
+明确填写 `metadata.paired`。配对分析只使用各细胞类型过滤后完整的一对一配对。落单样本不补位，同一受试者同条件的多份文库先审查能否合并。非配对分析也要核对重复受试者。若没有受试者信息，必须另有依据说明各样本相互独立。组成分析以该样本全部保留细胞为分母。样本中未观察到某类细胞，比例记为 0%。伪批量细胞数下限只用于差异分析，所以两种分析的有效配对数可能不同。推断分析另查 `06_composition/composition_sample_audit.csv`、`07_differential_expression/de_sample_audit.csv` 和对应状态表。重复数不足只做描述。
+
+
 这是一个面向医学与生命科学研究者的、配置驱动、样本感知、可审计的单细胞分析工作流。
 
 项目仓库：[Potato-AI0815/singlecell-publication-workflow](https://github.com/Potato-AI0815/singlecell-publication-workflow)  

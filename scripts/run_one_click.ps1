@@ -56,28 +56,43 @@ if (-not $SkipDependencyCheck) {
 }
 
 $runArgs = @((Join-Path $SkillRoot 'run_all.R'), $Config, "--mode=$Mode")
-$runOutput = & $Rscript @runArgs 2>&1 | Tee-Object -Variable captured
-$exitCode = $LASTEXITCODE
-$runOutput | ForEach-Object { Write-Host $_ }
+# Windows PowerShell 5.1 wraps every native stderr line in an ErrorRecord; with
+# $ErrorActionPreference='Stop' the merged 2>&1 stream turns warnings such as
+# "There were 50 or more warnings" into a terminating NativeCommandError that
+# masks the real exit code. Invoke with 'Continue' so $LASTEXITCODE survives,
+# then split the merged stream back apart by record type: stdout stays clean for
+# RUN_COMPLETE parsing, stderr is re-emitted on the error stream as diagnostics.
+$previousPreference = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+try {
+  $mergedOutput = @(& $Rscript @runArgs 2>&1)
+  $exitCode = $LASTEXITCODE
+} finally {
+  $ErrorActionPreference = $previousPreference
+}
+$stdoutLines = @($mergedOutput | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] })
+$stderrLines = @($mergedOutput | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] })
+foreach ($line in $stdoutLines) { Write-Host "$line" }
+foreach ($line in $stderrLines) { [Console]::Error.WriteLine("[singlecell][stderr] $line") }
 if ($exitCode -ne 0) {
-  Write-Error "Workflow failed with R exit code $exitCode."
+  Write-Error "Workflow failed with R exit code $exitCode." -ErrorAction Continue
   exit $exitCode
 }
 
-$resultLine = $captured | Where-Object { "$_" -match '^RUN_COMPLETE=' } | Select-Object -Last 1
+$resultLine = $stdoutLines | Where-Object { "$_" -match '^RUN_COMPLETE=' } | Select-Object -Last 1
 if (-not $resultLine) {
-  Write-Error 'R completed without emitting RUN_COMPLETE=<result_root>.'
+  Write-Error 'R completed without emitting RUN_COMPLETE=<result_root>.' -ErrorAction Continue
   exit 20
 }
 $resultRoot = ("$resultLine" -replace '^RUN_COMPLETE=', '').Trim()
 $statusPath = Join-Path $resultRoot '14_qa\FINAL_STATUS.txt'
 if (-not (Test-Path -LiteralPath $statusPath -PathType Leaf)) {
-  Write-Error "Final QA status file is missing: $statusPath"
+  Write-Error "Final QA status file is missing: $statusPath" -ErrorAction Continue
   exit 21
 }
 $status = (Get-Content -LiteralPath $statusPath -Raw).Trim()
 if ($status -notin @('PASS','PASS_WITH_WARNINGS')) {
-  Write-Error "Final QA did not pass: $status"
+  Write-Error "Final QA did not pass: $status" -ErrorAction Continue
   exit 22
 }
 Write-Host "[singlecell] FINAL_STATUS=$status"

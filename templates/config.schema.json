@@ -72,6 +72,12 @@
             "null"
           ]
         },
+        "include_sample_ids": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1, "pattern": "^\\S(?:.*\\S)?$"},
+          "uniqueItems": true,
+          "description": "Exact sample IDs after metadata mapping. Quote identifiers. An empty array keeps all samples."
+        },
         "sample_metadata_key": {
           "type": "string"
         }
@@ -141,6 +147,10 @@
     },
     "comparisons": {
       "type": "object",
+      "properties": {
+        "minimum_cells_per_pseudobulk": {"type": "integer", "minimum": 1},
+        "minimum_replicates_per_condition": {"type": "integer", "minimum": 1}
+      },
       "additionalProperties": true
     },
     "pathways": {
@@ -722,8 +732,10 @@
           ]
         },
         "embedding_point_size": {
-          "type": "number",
-          "exclusiveMinimum": 0
+          "oneOf": [
+            {"const": "auto"},
+            {"type": "number", "exclusiveMinimum": 0}
+          ]
         },
         "embedding_point_alpha": {
           "type": "number",

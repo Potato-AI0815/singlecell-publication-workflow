@@ -9,6 +9,7 @@ input:
   metadata_barcode_column: cell_id
   sample_metadata_path: null      # optional one-row-per-sample metadata
   sample_metadata_key: sample_id
+  include_sample_ids: []          # optional preset sample IDs; default [] imports all samples. Always quote every ID (e.g. ["001", "002"]) so leading zeros are preserved; exact match on standardized sample_id before QC; missing/duplicated/empty/ambiguous IDs stop the run with an error
   raw_matrix_path: null
   accepted_object_path: null  # required for a new reannotate run
   species: human             # human|mouse
@@ -73,7 +74,7 @@ annotation:
 comparisons:
   reference: Control
   target: Treatment
-  covariates: []
+  covariates: []                 # optional batch, tissue. Pairing adds patient_id automatically
   minimum_cells_per_pseudobulk: 20
   minimum_replicates_per_condition: 3
   allowed_annotation_confidence: [High, Medium]
@@ -311,7 +312,7 @@ figures:
 
   reduction: auto
   embedding_axis_style: arrows
-  embedding_point_size: 0.20
+  embedding_point_size: auto     # positive numeric overrides retain a fixed point size
   embedding_point_alpha: 0.78
   max_embedding_points: 80000
   raster_threshold: 30000

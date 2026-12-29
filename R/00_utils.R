@@ -33,7 +33,9 @@ write_csv_safe <- function(x, path) {
   if (requireNamespace("data.table", quietly = TRUE)) data.table::fwrite(as.data.frame(x), path, na = "NA") else utils::write.csv(x, path, row.names = FALSE, na = "NA")
 }
 read_csv_safe <- function(path) {
-  if (requireNamespace("data.table", quietly = TRUE)) data.table::fread(path, data.table = FALSE) else utils::read.csv(path, check.names = FALSE)
+  # keepLeadingZeros preserves identifiers such as "01" vs "1" instead of
+  # merging them into one integer when reading CSVs back.
+  if (requireNamespace("data.table", quietly = TRUE)) data.table::fread(path, data.table = FALSE, keepLeadingZeros = TRUE) else utils::read.csv(path, check.names = FALSE)
 }
 
 append_issue <- function(ctx, stage, severity, message, evidence = NA_character_) {
@@ -75,6 +77,35 @@ inventory_path <- function(path, hash = TRUE, max_gb = 20) {
   data.frame(path = normalizePath(paths, winslash = "/", mustWork = TRUE), bytes = info$size, modified = format(info$mtime, "%Y-%m-%d %H:%M:%S %Z"), sha256 = if (hash) vapply(paths, sha256_file, character(1), max_gb=max_gb) else NA_character_, stringsAsFactors = FALSE)
 }
 
+# A completed stage can only be reused for the same cohort and model.
+# Store a digest rather than a second copy of sample identifiers.
+analysis_design_id <- function(cfg) {
+  ids <- cfg$input$include_sample_ids
+  if (!is.null(ids) && length(ids) && (!is.character(ids) || anyNA(ids) ||
+      any(!nzchar(ids)) || any(ids != trimws(ids)) || anyDuplicated(ids)))
+    stop("Invalid input.include_sample_ids. Use unique quoted IDs without whitespace padding.")
+  if (!is.null(cfg$metadata$paired) && (!is.logical(cfg$metadata$paired) ||
+      length(cfg$metadata$paired) != 1L || is.na(cfg$metadata$paired)))
+    stop("metadata.paired must be a boolean")
+  for (key in c("minimum_replicates_per_condition", "minimum_cells_per_pseudobulk")) {
+    v <- cfg$comparisons[[key]]
+    if (!is.null(v) && (!is.numeric(v) || length(v) != 1L || !is.finite(v) || v < 1 || v != floor(v)))
+      stop(key, " must be a positive integer")
+  }
+  input <- cfg$input
+  input$include_sample_ids <- if (length(ids)) sort(ids, method = "radix") else NULL
+  paths <- c(input$metadata_path, input$sample_metadata_path)
+  metadata_hash <- vapply(paths, sha256_file, character(1))
+  digest::digest(list(project = cfg$project_name, input = input, metadata = cfg$metadata,
+                      metadata_hash = metadata_hash, comparisons = cfg$comparisons), algo = "sha256")
+}
+
+check_cached_design <- function(root, design_id) {
+  file <- file.path(root, "00_input_audit", "analysis_design.sha256")
+  if (!file.exists(file) || !identical(readLines(file, warn = FALSE), design_id))
+    stop("Cached cohort or design differs or predates design checks. Use a new run_id for a full run.")
+}
+
 init_context <- function(config_path, skill_root, mode_override = NULL) {
   cfg <- read_yaml_strict(config_path)
   if (!is.null(mode_override) && nzchar(mode_override)) cfg$analysis$mode <- mode_override
@@ -85,16 +116,25 @@ init_context <- function(config_path, skill_root, mode_override = NULL) {
   output_base <- cfg$output$root %||% "auto"
   if (identical(output_base, "auto")) output_base <- file.path(project_root, "single_cell_results")
   output_base <- safe_dir(output_base)
+  design_id <- analysis_design_id(cfg)
   latest_pointer <- file.path(output_base, "LATEST_RUN.txt")
   existing_root <- cfg$output$existing_result_root %||% NULL
+  if (identical(mode, "figures_only")) {
+    if (is.null(existing_root) || !dir.exists(existing_root))
+      stop("output.existing_result_root is required for mode figures_only")
+    check_cached_design(existing_root, design_id)
+  }
   if (identical(mode, "resume") && file.exists(latest_pointer)) {
     result_root <- trimws(readLines(latest_pointer, warn = FALSE)[1])
     if (!dir.exists(result_root)) stop("LATEST_RUN points to missing directory: ", result_root)
     result_root <- normalizePath(result_root, winslash = "/", mustWork = TRUE)
+    check_cached_design(result_root, design_id)
   } else {
     run_id <- cfg$run_id %||% "auto"
     if (identical(run_id, "auto")) run_id <- now_stamp()
     result_root <- safe_dir(file.path(output_base, paste0(cfg$project_name %||% "scRNA", "_", run_id)))
+    if (length(list.files(result_root, all.files = TRUE, no.. = TRUE)))
+      stop("Result directory already contains files. Use a new run_id or resume the same design.")
     writeLines(result_root, latest_pointer)
   }
   keys <- c("input","objects","qc","cluster","annotation","markers","composition","de","pathways","main","extended","source","text","logs","qa","audit","manifests","plot_rds","advanced")
@@ -105,6 +145,7 @@ init_context <- function(config_path, skill_root, mode_override = NULL) {
   target_root <- if(!is.null(existing_root) && dir.exists(existing_root)) normalizePath(existing_root,winslash="/",mustWork=TRUE) else NULL
   if(mode%in%c("audit","figures_only") && is.null(target_root)) stop("output.existing_result_root is required for mode ",mode)
   ctx <- list(cfg=cfg, config_path=normalizePath(config_path,winslash="/",mustWork=TRUE), skill_root=normalizePath(skill_root,winslash="/",mustWork=TRUE), project_root=project_root, result_root=result_root, target_result_root=target_root, dirs=dirs)
+  writeLines(design_id, file.path(dirs$input, "analysis_design.sha256"))
   write_yaml(cfg, file.path(dirs$input, "config_resolved.yml"))
   manifest <- list(project_name=cfg$project_name, mode=mode, start_time=now_iso(), config_path=ctx$config_path, skill_root=ctx$skill_root, result_root=result_root)
   write_yaml(manifest, file.path(dirs$input, "run_manifest.yml"))
@@ -154,7 +195,10 @@ run_stage <- function(ctx, id, script) {
     env <- new.env(parent=globalenv())
     sys.source(path, envir=env)
     if (!exists("stage_main", envir=env, inherits=FALSE)) stop("stage_main(ctx) missing in ", script)
-    env$stage_main(ctx)
+    withCallingHandlers(env$stage_main(ctx), warning = function(w) {
+      # Record details in this stage's log without suppressing the R warning.
+      message("[R warning] ", conditionMessage(w))
+    })
     ok <- TRUE
   }, error=function(e){
     append_issue(ctx,id,"FAIL",conditionMessage(e),script)
@@ -256,3 +300,243 @@ split_genes <- function(x) {
 }
 
 status_table <- function(status, reason, n=NA_integer_) data.frame(status=status,reason=reason,n=n,stringsAsFactors=FALSE)
+
+# ---------------------------------------------------------------------------
+# Shared design guards for stages 08 (composition) and 09 (pseudobulk DE).
+# All guards operate on one row per biological sample within a single cell
+# type and return per-sample inclusion audits so no sample is ever dropped
+# silently. Inference statuses: EVALUABLE (thresholds met), DESCRIPTIVE
+# (valid data below the inference threshold), NOT_EVALUABLE (structurally
+# invalid; never downgraded to a different design).
+# ---------------------------------------------------------------------------
+
+# Delete only the listed files (used by 08/09 to clear their own previous
+# outputs so a re-run can never read stale statistics).
+remove_if_exists <- function(paths) {
+  existing <- paths[file.exists(paths)]
+  if (any(dir.exists(existing))) stop("Refusing to replace an output directory")
+  if (length(existing) && !all(file.remove(existing)))
+    stop("Could not retire a previous stage output. Use a new run directory.")
+  invisible(TRUE)
+}
+
+# Validate the sample-level design of one cell type against the configured
+# comparison. df must contain sample_col, condition_col and (optionally)
+# patient_col; na_columns lists additional columns that must be non-missing
+# for a row to enter the model (e.g. covariates); min_cells/cells_col exclude
+# rows below a per-pseudobulk cell-count minimum with a recorded reason.
+# Rows with missing/blank sample_id are never admitted. min_rep must be a
+# single positive whole number.
+#
+# paired=TRUE: patient_id must be valid; only complete 1:1 pairs are kept;
+#   duplicated patient x condition excludes every row of that patient (no
+#   arbitrary pickup, no pseudo-replication); unmatched patients are
+#   explicitly excluded; a paired design is never downgraded to unpaired.
+# paired=FALSE: when patient_id is provided, patient structure is judged on
+#   every eligible row after technical filtering. A patient contributing more
+#   than one row (repeated within a condition or spanning both conditions)
+#   loses all of its rows, and partial patient_id missingness is intercepted;
+#   when no patient information exists at all, sample_id is used as the
+#   independent unit and this is recorded.
+validate_design <- function(df, ref, tar, paired = FALSE, min_rep = 3,
+                            sample_col = "sample_id", patient_col = "patient_id",
+                            condition_col = "condition", na_columns = character(),
+                            min_cells = NULL, cells_col = "cell_count") {
+  ref <- as.character(ref); tar <- as.character(tar)
+  if (length(ref) != 1L || length(tar) != 1L || is.na(ref) || is.na(tar) || !nzchar(ref) || !nzchar(tar))
+    stop("reference and target conditions must be single non-missing values")
+  if (identical(ref, tar)) stop("reference and target conditions must be distinct: ", ref)
+  mr <- suppressWarnings(as.numeric(min_rep))
+  if (length(mr) != 1L || is.na(mr) || !is.finite(mr) || mr <= 0 || mr != floor(mr))
+    stop("min_rep must be a single positive whole number, got: ", paste(deparse(min_rep), collapse = ""))
+  min_rep <- as.integer(mr)
+  if (!is.null(min_cells)) {
+    mc <- suppressWarnings(as.numeric(min_cells))
+    if (length(mc) != 1L || is.na(mc) || !is.finite(mc) || mc < 0)
+      stop("min_cells must be a single non-negative finite number, got: ", paste(deparse(min_cells), collapse = ""))
+    min_cells <- mc
+    if (!cells_col %in% names(df)) stop("cells_col not found in data: ", cells_col)
+  }
+
+  result <- function(status, reason, data, audit, n_reference, n_target, n_pairs, paired_effective, unit) {
+    list(status = status, reason = reason, data = data, audit = audit,
+         n_reference = as.integer(n_reference), n_target = as.integer(n_target),
+         n_pairs = as.integer(n_pairs), paired_effective = isTRUE(paired_effective), unit = unit)
+  }
+
+  has_patient <- patient_col %in% names(df)
+  pat <- if (has_patient) as.character(df[[patient_col]]) else rep(NA_character_, nrow(df))
+  pat[is.na(pat) | !nzchar(trimws(pat))] <- NA_character_
+  cond <- as.character(df[[condition_col]])
+  samp <- as.character(df[[sample_col]])
+  samp_missing <- is.na(samp) | !nzchar(trimws(samp))
+
+  scope <- cond %in% c(ref, tar)
+  n <- sum(scope)
+  w <- df[scope, , drop = FALSE]
+  audit <- data.frame(sample_id = samp[scope], patient_id = pat[scope], condition = cond[scope],
+                      included = rep(FALSE, n), reason = rep(NA_character_, n), stringsAsFactors = FALSE)
+  if (n == 0L)
+    return(result("NOT_EVALUABLE", "no samples in the compared conditions", w, audit, 0L, 0L, 0L, FALSE, NA_character_))
+
+  reason <- rep(NA_character_, n)
+  sm <- samp_missing[scope]
+  reason[sm] <- "excluded: missing or blank sample_id"
+  dup_samp <- duplicated(audit$sample_id) | duplicated(audit$sample_id, fromLast = TRUE)
+  reason[dup_samp & is.na(reason)] <- "excluded: duplicated sample_id within cell type (contradictory metadata)"
+  if (!is.null(min_cells)) {
+    cc <- suppressWarnings(as.numeric(w[[cells_col]]))
+    below <- is.na(cc) | cc < min_cells
+    reason[below & is.na(reason)] <- paste0("excluded: cell count below minimum per pseudobulk (minimum ", min_cells, ")")
+  }
+  miss_names <- rep("", n)
+  for (cc in na_columns) {
+    if (!cc %in% names(w)) next
+    v <- w[[cc]]
+    miss <- is.na(v) | (is.character(v) & !nzchar(trimws(v)))
+    miss_names[miss] <- paste0(miss_names[miss], ifelse(nzchar(miss_names[miss]), ",", ""), cc)
+  }
+  hit <- nzchar(miss_names) & is.na(reason)
+  reason[hit] <- paste0("excluded: missing value in required column(s): ", miss_names[hit])
+
+  finish <- function(status, msg, keep, n_reference, n_target, n_pairs, paired_effective, unit) {
+    audit$included <- keep
+    audit$reason <- reason
+    result(status, msg, w[keep, , drop = FALSE], audit, n_reference, n_target, n_pairs, paired_effective, unit)
+  }
+
+  if (isTRUE(paired)) {
+    unit <- "patient_id"
+    if (!has_patient || all(is.na(audit$patient_id))) {
+      reason[is.na(reason)] <- "excluded: paired design requires valid patient_id; none available"
+      return(finish("NOT_EVALUABLE",
+                    "paired design requires valid patient_id; none available (downgrade to unpaired is not permitted)",
+                    rep(FALSE, n), 0L, 0L, 0L, FALSE, unit))
+    }
+    miss_pat <- is.na(audit$patient_id)
+    reason[miss_pat & is.na(reason)] <- "excluded: patient_id missing under paired design"
+    cand <- is.na(reason)
+    pair_patients <- character()
+    for (p in unique(audit$patient_id[cand])) {
+      rows <- which(cand & audit$patient_id == p)
+      nref <- sum(audit$condition[rows] == ref)
+      ntar <- sum(audit$condition[rows] == tar)
+      if (nref == 1L && ntar == 1L) {
+        pair_patients <- c(pair_patients, p)
+      } else if (nref >= 1L && ntar >= 1L) {
+        reason[rows] <- "excluded: duplicated patient x condition; arbitrary pickup forbidden (pseudo-replication guard)"
+      } else {
+        reason[rows] <- paste0("excluded: unmatched patient (only ", if (nref >= 1L) ref else tar, " present)")
+      }
+    }
+    keep <- cand & audit$patient_id %in% pair_patients
+    reason[keep] <- "included: complete 1:1 pair"
+    n_pairs <- length(pair_patients)
+    if (n_pairs == 0L)
+      return(finish("NOT_EVALUABLE",
+                    "no complete 1:1 pairs under paired design; downgrade to unpaired is not permitted",
+                    keep, 0L, 0L, 0L, FALSE, unit))
+    status <- if (n_pairs >= min_rep) "EVALUABLE" else "DESCRIPTIVE"
+    msg <- sprintf("%d complete 1:1 pairs (minimum %d for inference)%s",
+                   n_pairs, min_rep, if (status == "DESCRIPTIVE") "; descriptive only" else "")
+    return(finish(status, msg, keep, n_pairs, n_pairs, n_pairs, TRUE, unit))
+  }
+
+  if (!has_patient || all(is.na(audit$patient_id))) {
+    unit <- "sample_id"
+    keep <- is.na(reason)
+    reason[keep] <- "included: independent sample (no patient_id available; sample_id used as independent unit)"
+    nref <- sum(keep & audit$condition == ref)
+    ntar <- sum(keep & audit$condition == tar)
+    if (nref == 0L || ntar == 0L)
+      return(finish("NOT_EVALUABLE", "one compared group has no valid independent samples after design filtering",
+                    keep, nref, ntar, 0L, FALSE, unit))
+    status <- if (min(nref, ntar) >= min_rep) "EVALUABLE" else "DESCRIPTIVE"
+    msg <- sprintf("independent units (sample_id; no patient_id available): %d %s vs %d %s (minimum %d per group)%s",
+                   nref, ref, ntar, tar, min_rep, if (status == "DESCRIPTIVE") "; descriptive only" else "")
+    return(finish(status, msg, keep, nref, ntar, 0L, FALSE, unit))
+  }
+
+  unit <- "patient_id"
+  miss_pat <- is.na(audit$patient_id)
+  if (any(miss_pat)) reason[miss_pat & is.na(reason)] <- "excluded: patient_id partially missing under unpaired design"
+  # Count only technically eligible rows, just as in the paired branch.
+  # Multiple eligible libraries from a donor must never be counted twice.
+  tab <- is.na(reason)
+  for (p in unique(audit$patient_id[tab])) {
+    rows <- which(tab & audit$patient_id == p)
+    if (length(rows) == 1L) next
+    nref <- sum(audit$condition[rows] == ref)
+    ntar <- sum(audit$condition[rows] == tar)
+    parts <- character()
+    if (nref > 1L || ntar > 1L) parts <- c(parts, "same patient repeated within condition (pseudo-replication risk)")
+    if (nref >= 1L && ntar >= 1L) parts <- c(parts, "patient spans both conditions under unpaired design")
+    fresh <- rows[is.na(reason[rows])]
+    reason[fresh] <- paste0("excluded: ", paste(parts, collapse = "; "))
+  }
+  keep <- is.na(reason)
+  reason[keep] <- "included: independent patient unit"
+  nref <- sum(keep & audit$condition == ref)
+  ntar <- sum(keep & audit$condition == tar)
+  if (nref == 0L || ntar == 0L)
+    return(finish("NOT_EVALUABLE", "one compared group has no valid independent samples after design filtering",
+                  keep, nref, ntar, 0L, FALSE, unit))
+  status <- if (min(nref, ntar) >= min_rep) "EVALUABLE" else "DESCRIPTIVE"
+  msg <- sprintf("independent units (patient_id): %d %s vs %d %s (minimum %d per group)%s",
+                 nref, ref, ntar, tar, min_rep, if (status == "DESCRIPTIVE") "; descriptive only" else "")
+  finish(status, msg, keep, nref, ntar, 0L, FALSE, unit)
+}
+
+# Reject non-integer, negative or non-finite count values while preserving
+# sparsity (only the non-zero slot is inspected for sparse matrices).
+validate_count_matrix <- function(mat) {
+  if (!is.matrix(mat) && !inherits(mat, "Matrix"))
+    return(list(ok = FALSE, reason = "count matrix has unsupported class", sparse = FALSE))
+  sparse <- inherits(mat, "sparseMatrix")
+  if (sparse && !"x" %in% methods::slotNames(mat))
+    return(list(ok = FALSE, reason = "sparse counts have no numeric values", sparse = TRUE))
+  v <- if (sparse) mat@x else as.vector(mat)
+  if (!is.numeric(v))
+    return(list(ok = FALSE, reason = "count values must be numeric", sparse = sparse))
+  if (!length(v)) return(list(ok = FALSE, reason = "count matrix is empty", sparse = sparse))
+  if (any(!is.finite(v))) return(list(ok = FALSE, reason = "count matrix contains non-finite values", sparse = sparse))
+  if (any(v < 0)) return(list(ok = FALSE, reason = "count matrix contains negative values", sparse = sparse))
+  if (any(abs(v - round(v)) > 1e-6)) return(list(ok = FALSE, reason = "count matrix contains non-integer values", sparse = sparse))
+  list(ok = TRUE, reason = NA_character_, sparse = sparse)
+}
+
+# Subset count columns by explicit id match so row/column order can never
+# silently mismatch the metadata; stops on duplicated column names, duplicated
+# or invalid requested ids, and ids with no count column.
+align_counts_to_meta <- function(counts, ids) {
+  ids <- as.character(ids)
+  cn <- colnames(counts)
+  if (is.null(cn)) stop("count matrix has no column names")
+  if (any(duplicated(cn)))
+    stop("count matrix has duplicated column names: ", paste(unique(cn[duplicated(cn)]), collapse = ", "))
+  if (any(is.na(ids))) stop("requested ids contain missing values")
+  if (any(!nzchar(ids))) stop("requested ids contain blank values")
+  if (any(duplicated(ids)))
+    stop("requested ids contain duplicates: ", paste(unique(ids[duplicated(ids)]), collapse = ", "))
+  idx <- match(ids, cn)
+  if (any(is.na(idx)))
+    stop("count matrix columns missing for id(s): ", paste(ids[is.na(idx)], collapse = ", "))
+  out <- counts[, idx, drop = FALSE]
+  if (!identical(colnames(out), ids)) stop("count column alignment failed")
+  out
+}
+
+# Build a model matrix with explicit guards: no silent row dropping from
+# missing values, no rank deficiency (confounding), and a minimum residual
+# degrees of freedom for dispersion estimation.
+build_design_checked <- function(df, form, min_resid_df = 1L) {
+  design <- model.matrix(form, df)
+  if (nrow(design) != nrow(df))
+    stop("model matrix dropped rows because of missing values; screen covariates before modelling")
+  r <- qr(design)$rank
+  if (r < ncol(design)) stop("design matrix is rank deficient; condition may be confounded")
+  resid_df <- nrow(design) - r
+  if (resid_df < min_resid_df)
+    stop("insufficient residual degrees of freedom: ", resid_df, " < ", min_resid_df)
+  list(design = design, resid_df = resid_df)
+}

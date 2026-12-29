@@ -83,6 +83,9 @@ cluster_score_summary <- function(md, clusters, score_names, labels) {
 
 stage_main <- function(ctx) {
   obj<-readRDS(file.path(ctx$dirs$objects,"05_clustered.rds"));cfg<-ctx$cfg;obj<-join_layers_safe(obj,"RNA");Seurat::DefaultAssay(obj)<-"RNA"
+  ids <- cfg$input$include_sample_ids
+  if (length(ids) && (!"sample_id" %in% names(obj[[]]) || any(!obj$sample_id %in% ids)))
+    stop("Clustered object contains samples outside input.include_sample_ids. Start a new full run.")
   if(!"data"%in%SeuratObject::Layers(obj[["RNA"]]))obj<-Seurat::NormalizeData(obj,verbose=FALSE)
   mat<-get_layer_safe(obj,"RNA","data");sp<-tolower(cfg$input$species %||% "human")
   default_l1<-if(sp=="mouse")file.path(ctx$skill_root,"resources","marker_dictionary_mouse_l1.csv") else file.path(ctx$skill_root,"resources","marker_dictionary_human_l1.csv")

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Add audited sample selection, complete-pair checks for composition and pseudobulk, and design validation before reusing a cached analysis.
+
+
 ## v0.1.0-alpha — 2026-08-06
 
 First GitHub-oriented alpha release.

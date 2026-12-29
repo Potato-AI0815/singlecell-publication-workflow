@@ -12,6 +12,7 @@ on:
       - "templates/**"
       - "resources/**"
       - "run_all.R"
+      - "scripts/run_one_click.ps1"
       - "install_dependencies.R"
       - ".github/workflows/r-core-smoke-test.yml"
   pull_request:
@@ -22,6 +23,7 @@ on:
       - "templates/**"
       - "resources/**"
       - "run_all.R"
+      - "scripts/run_one_click.ps1"
       - "install_dependencies.R"
 
 permissions:
@@ -32,6 +34,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  launcher-regression:
+    name: Windows PowerShell exit codes
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check warnings and failure propagation using isolated fixtures
+        shell: powershell
+        run: ./tests/test_launcher.ps1
+
   core-smoke:
     name: Core R workflow
     runs-on: ubuntu-latest
@@ -76,12 +88,21 @@ jobs:
             any::concaveman
             any::dbscan
             any::png
+            any::statmod
             bioc::edgeR
             bioc::limma
             bioc::fgsea
             any::msigdbr
             any::sessioninfo
           packages: any::sessioninfo
+
+      - name: Validate sample inclusion, model design, cache reuse and embedding visibility
+        run: |
+          Rscript tests/test_cohort_lock.R
+          Rscript tests/test_design_guards.R
+          Rscript tests/test_cache_and_pairs.R
+          Rscript tests/test_paired_contrast.R
+          Rscript tests/test_embedding_visibility.R
 
       - name: Generate synthetic single-cell input
         run: |

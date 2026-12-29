@@ -1,4 +1,16 @@
 #!/usr/bin/env Rscript
+# Plot layout queries can open R's default device before an explicit export.
+# Keep this headless device off disk so the caller's Rplots.pdf is untouched.
+if (!interactive()) {
+  options(device = function(width = 7, height = 7, ...) {
+    # An in-memory raster device can resolve system fonts during grob layout.
+    if (requireNamespace("ragg", quietly = TRUE)) {
+      invisible(ragg::agg_capture(width = width, height = height, units = "in", res = 144, ...))
+    } else {
+      grDevices::pdf(file = NULL, width = width, height = height, ...)
+    }
+  })
+}
 args <- commandArgs(trailingOnly = TRUE)
 if (!length(args)) stop("Usage: Rscript run_all.R /absolute/path/config.yml [--mode=full|fast|resume|reannotate|figures_only|audit|project_profile]")
 config_args <- args[!grepl("^--", args)]
