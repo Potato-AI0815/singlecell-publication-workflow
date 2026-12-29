@@ -69,7 +69,10 @@ jobs:
         uses: r-lib/actions/setup-r-dependencies@v2
         with:
           cache: always
+          # Bioconductor 3.22 uses BiocParallel 1.44 with the two-argument
+          # Boost construct_n API. BH 1.93 introduces a third argument.
           extra-packages: |
+            cran::BH@1.90.0-1
             any::yaml
             any::digest
             any::data.table
@@ -208,7 +211,8 @@ jobs:
       - name: Record R session
         if: always()
         run: |
-          Rscript -e 'sessioninfo::session_info()' \
+          mkdir -p tests/tmp_smoke_project
+          Rscript -e 'if (requireNamespace("sessioninfo", quietly=TRUE)) sessioninfo::session_info() else print(sessionInfo())' \
             > tests/tmp_smoke_project/R_session_info.txt
 
       - name: Upload QA and logs
